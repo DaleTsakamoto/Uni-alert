@@ -1,0 +1,100 @@
+name: Epic Express Pass check
+
+on:
+  schedule:
+    - cron: "2-59/5 * 28-31 12 *"
+    - cron: "2-59/5 * 1,2 1 *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: epic-express
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+      QUANTITY: "1"   # number of passes you need
+      MANUAL: ${{ github.event_name == 'workflow_dispatch' }}
+    steps:
+      - name: Check Universal calendar
+        shell: python
+        run: |
+          import json, os, sys, urllib.request
+          from datetime import datetime
+          from zoneinfo import ZoneInfo
+
+          API = os.environ.get("API_URL") or (
+              "https://comm-api.universaldestinationsandexperiences.com/occ/v2/uor_b2c"
+              "/products/fetchCalendarDatesWithPriceAndInventory?lang=en&curr=USD")
+          NTFY = os.environ.get("NTFY_URL") or "https://ntfy.sh"
+          BUY = ("https://store.universalorlando.com/en/us/store/c/"
+                 "uo_ice_default_pb_express/AO_UEP_01D_01U_EPIC_ICE?config=true")
+          PART = "170150210003"
+          WANTED = ["2026-12-31", "2027-01-01"]
+          CONTROL = "2027-01-04"  # extra date, shown for comparison only
+
+          topic = os.environ.get("NTFY_TOPIC", "").strip()
+          if not topic:
+              sys.exit("Add a repository secret named NTFY_TOPIC first.")
+          manual = os.environ.get("MANUAL") == "true"
+          today = (os.environ.get("TODAY")
+                   or datetime.now(ZoneInfo("America/New_York")).date().isoformat())
+          wanted = [d for d in WANTED if d >= today]
+          if not wanted:
+              print("Both dates have passed. Nothing to check.")
+              sys.exit(0)
+
+          def post(url, data, headers):
+              req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+              with urllib.request.urlopen(req, timeout=30) as r:
+                  return r.read()
+
+          def notify(title, message, priority):
+              post(NTFY, json.dumps({
+                  "topic": topic, "title": title, "message": message,
+                  "priority": priority, "click": BUY}).encode(),
+                  {"Content-Type": "application/json"})
+
+          body = {"currency": "USD", "events": [{
+              "partNumber": PART, "startDate": wanted[0], "endDate": CONTROL,
+              "quantity": int(os.environ.get("QUANTITY") or 1)}]}
+          data = json.loads(post(API, json.dumps(body).encode(), {
+              "Content-Type": "application/json", "Accept": "application/json"}))
+
+          days = {}
+          for item in data["eventAvailability"]:
+              if item.get("partNumber") == PART:
+                  for day in item.get("calendarDates") or []:
+                      days[day["date"]] = day
+          if not days:
+              sys.exit("Universal returned no dates, so this check failed.")
+
+          def status(date):
+              day = days.get(date)
+              if day is None:
+                  return False, "not listed"
+              is_open = not day.get("forceSoldOut") and any(
+                  e.get("isAvailable") is True and not e.get("forceSoldOut")
+                  for e in day.get("inventoryEvents") or [])
+              prices = day.get("pricing") or []
+              price = prices[0].get("formattedFullVariantPrice", "") if prices else ""
+              return is_open, ("AVAILABLE " + price if is_open else "sold out").strip()
+
+          results = {d: status(d) for d in wanted + [CONTROL]}
+          summary = "\n".join(f"{d}: {text}" for d, (_, text) in results.items())
+          print(summary)
+          for d in wanted:
+              print(d, "raw:", json.dumps(days.get(d)))
+
+          found = [d for d in wanted if results[d][0]]
+          if found:
+              notify("Epic Express Pass available!",
+                     "\n".join(f"{d}: {results[d][1]}" for d in found)
+                     + "\nTap to buy.", 5)
+          elif manual:
+              notify("Epic Express test worked", summary, 3)
