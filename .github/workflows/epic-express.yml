@@ -1,100 +1,155 @@
 name: Epic Express Pass check
 
 on:
-  schedule:
-    - cron: "2-59/5 * 28-31 12 *"
-    - cron: "2-59/5 * 1,2 1 *"
   workflow_dispatch:
+    inputs:
+      mode:
+        description: "watch = start the alert, test = one check now"
+        type: choice
+        default: watch
+        options: [watch, test, continue]
+  schedule:   # backup only, restarts the watch if it ever stops
+    - cron: "17 */3 28-31 12 *"
+    - cron: "17 */3 1 1 *"
 
-permissions: {}
+permissions:
+  actions: write   # lets a finishing run start the next one
 
 concurrency:
-  group: epic-express
+  group: epic-${{ inputs.mode == 'test' && 'test' || 'watch' }}
   cancel-in-progress: false
 
 jobs:
   check:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 350
     env:
       NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
       QUANTITY: "1"   # number of passes you need
-      MANUAL: ${{ github.event_name == 'workflow_dispatch' }}
+      MODE: ${{ inputs.mode || 'continue' }}
+      GH_TOKEN: ${{ github.token }}
+      PYTHONUNBUFFERED: "1"
     steps:
-      - name: Check Universal calendar
+      - name: Watch Universal calendar
         shell: python
         run: |
-          import json, os, sys, urllib.request
+          import json, os, sys, time, urllib.request
           from datetime import datetime
           from zoneinfo import ZoneInfo
 
-          API = os.environ.get("API_URL") or (
+          env = os.environ.get
+          API = env("API_URL") or (
               "https://comm-api.universaldestinationsandexperiences.com/occ/v2/uor_b2c"
               "/products/fetchCalendarDatesWithPriceAndInventory?lang=en&curr=USD")
-          NTFY = os.environ.get("NTFY_URL") or "https://ntfy.sh"
+          NTFY = env("NTFY_URL") or "https://ntfy.sh"
           BUY = ("https://store.universalorlando.com/en/us/store/c/"
                  "uo_ice_default_pb_express/AO_UEP_01D_01U_EPIC_ICE?config=true")
           PART = "170150210003"
-          WANTED = ["2026-12-31", "2027-01-01"]
-          CONTROL = "2027-01-04"  # extra date, shown for comparison only
-
-          topic = os.environ.get("NTFY_TOPIC", "").strip()
+          WANTED = ["2026-12-31", "2027-01-01"]   # everything stops after the last one
+          CONTROL = "2027-01-04"                  # shown for comparison only
+          EVERY = float(env("EVERY") or 300)      # seconds between checks
+          RUN_FOR = float(env("RUN_FOR") or 330 * 60)
+          mode = env("MODE") or "continue"
+          topic = (env("NTFY_TOPIC") or "").strip()
           if not topic:
               sys.exit("Add a repository secret named NTFY_TOPIC first.")
-          manual = os.environ.get("MANUAL") == "true"
-          today = (os.environ.get("TODAY")
-                   or datetime.now(ZoneInfo("America/New_York")).date().isoformat())
-          wanted = [d for d in WANTED if d >= today]
-          if not wanted:
-              print("Both dates have passed. Nothing to check.")
-              sys.exit(0)
 
-          def post(url, data, headers):
-              req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+          def wanted_now():
+              today = env("TODAY") or datetime.now(
+                  ZoneInfo("America/New_York")).date().isoformat()
+              return [d for d in WANTED if d >= today]
+
+          def post(url, payload, headers=None):
+              req = urllib.request.Request(
+                  url, data=json.dumps(payload).encode(), method="POST",
+                  headers={"Content-Type": "application/json",
+                           "Accept": "application/json", **(headers or {})})
               with urllib.request.urlopen(req, timeout=30) as r:
                   return r.read()
 
           def notify(title, message, priority):
-              post(NTFY, json.dumps({
-                  "topic": topic, "title": title, "message": message,
-                  "priority": priority, "click": BUY}).encode(),
-                  {"Content-Type": "application/json"})
+              for attempt in range(3):
+                  try:
+                      post(NTFY, {"topic": topic, "title": title, "message": message,
+                                  "priority": priority, "click": BUY})
+                      return True
+                  except Exception as e:
+                      print("Push failed:", type(e).__name__)
+                      time.sleep(min(5, EVERY))
+              return False
 
-          body = {"currency": "USD", "events": [{
-              "partNumber": PART, "startDate": wanted[0], "endDate": CONTROL,
-              "quantity": int(os.environ.get("QUANTITY") or 1)}]}
-          data = json.loads(post(API, json.dumps(body).encode(), {
-              "Content-Type": "application/json", "Accept": "application/json"}))
+          def check(wanted):
+              data = json.loads(post(API, {"currency": "USD", "events": [{
+                  "partNumber": PART, "startDate": wanted[0], "endDate": CONTROL,
+                  "quantity": int(env("QUANTITY") or 1)}]}))
+              days = {day["date"]: day for item in data["eventAvailability"]
+                      if item.get("partNumber") == PART
+                      for day in item.get("calendarDates") or []}
+              if not days:
+                  raise ValueError("Universal returned no dates")
+              results = {}
+              for d in wanted + [CONTROL]:
+                  day = days.get(d)
+                  if day is None:
+                      results[d] = (False, "not listed")
+                      continue
+                  is_open = not day.get("forceSoldOut") and any(
+                      e.get("isAvailable") is True and not e.get("forceSoldOut")
+                      for e in day.get("inventoryEvents") or [])
+                  prices = day.get("pricing") or [{}]
+                  price = prices[0].get("formattedFullVariantPrice", "")
+                  results[d] = (is_open, f"AVAILABLE {price}" if is_open else "sold out")
+              return results
 
-          days = {}
-          for item in data["eventAvailability"]:
-              if item.get("partNumber") == PART:
-                  for day in item.get("calendarDates") or []:
-                      days[day["date"]] = day
-          if not days:
-              sys.exit("Universal returned no dates, so this check failed.")
+          start, failures, first = time.monotonic(), 0, True
+          while True:
+              wanted = wanted_now()
+              if not wanted:
+                  print("January 2 or later. The alert is finished.")
+                  sys.exit(0)
+              began = time.monotonic()
+              try:
+                  results = check(wanted)
+                  failures = 0
+                  summary = "\n".join(f"{d}: {t}" for d, (_, t) in results.items())
+                  print(datetime.now(ZoneInfo("America/New_York")).strftime("%b %d %I:%M %p"),
+                        "|", summary.replace("\n", " | "))
+                  found = [d for d in wanted if results[d][0]]
+                  if found:
+                      notify("Epic Express Pass available!",
+                             "\n".join(f"{d}: {results[d][1]}" for d in found)
+                             + "\nTap to buy.", 5)
+                  elif first and mode == "watch":
+                      notify("Epic Express alert is on", summary, 4)
+                  elif mode == "test":
+                      notify("Epic Express test worked", summary, 4)
+              except Exception as e:
+                  failures += 1
+                  print("Check failed:", type(e).__name__, e)
+                  if mode == "test" or (first and mode == "watch") or failures == 6:
+                      notify("Epic Express alert can't check",
+                             f"{type(e).__name__}: {e}. It will keep trying."
+                             if mode != "test" else f"{type(e).__name__}: {e}", 4)
+              if mode == "test":
+                  sys.exit(1 if failures else 0)
+              first = False
+              if time.monotonic() - start + EVERY > RUN_FOR:
+                  break
+              time.sleep(max(0, EVERY - (time.monotonic() - began)))
 
-          def status(date):
-              day = days.get(date)
-              if day is None:
-                  return False, "not listed"
-              is_open = not day.get("forceSoldOut") and any(
-                  e.get("isAvailable") is True and not e.get("forceSoldOut")
-                  for e in day.get("inventoryEvents") or [])
-              prices = day.get("pricing") or []
-              price = prices[0].get("formattedFullVariantPrice", "") if prices else ""
-              return is_open, ("AVAILABLE " + price if is_open else "sold out").strip()
-
-          results = {d: status(d) for d in wanted + [CONTROL]}
-          summary = "\n".join(f"{d}: {text}" for d, (_, text) in results.items())
-          print(summary)
-          for d in wanted:
-              print(d, "raw:", json.dumps(days.get(d)))
-
-          found = [d for d in wanted if results[d][0]]
-          if found:
-              notify("Epic Express Pass available!",
-                     "\n".join(f"{d}: {results[d][1]}" for d in found)
-                     + "\nTap to buy.", 5)
-          elif manual:
-              notify("Epic Express test worked", summary, 3)
+          workflow = env("GITHUB_WORKFLOW_REF").split("@")[0].rsplit("/", 1)[1]
+          url = (f"{env('GITHUB_API_URL')}/repos/{env('GITHUB_REPOSITORY')}"
+                 f"/actions/workflows/{workflow}/dispatches")
+          for attempt in range(3):
+              try:
+                  post(url, {"ref": env("GITHUB_REF_NAME"), "inputs": {"mode": "continue"}},
+                       {"Authorization": f"Bearer {env('GH_TOKEN')}"})
+                  print("Next run started.")
+                  break
+              except Exception as e:
+                  print("Handoff failed:", e)
+                  time.sleep(min(20, EVERY))
+          else:
+              notify("Epic Express alert needs a restart",
+                     "Open GitHub and tap Run workflow.", 5)
+              sys.exit(1)
