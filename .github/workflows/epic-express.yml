@@ -25,7 +25,6 @@ jobs:
     timeout-minutes: 350
     env:
       NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
-      QUANTITY: "1"   # number of passes you need
       MODE: ${{ inputs.mode || 'continue' }}
       GH_TOKEN: ${{ github.token }}
       PYTHONUNBUFFERED: "1"
@@ -33,7 +32,7 @@ jobs:
       - name: Watch Universal calendar
         shell: python
         run: |
-          import json, os, sys, time, urllib.request
+          import json, os, random, sys, time, urllib.request
           from datetime import datetime
           from zoneinfo import ZoneInfo
 
@@ -47,7 +46,8 @@ jobs:
           PART = "170150210003"
           WANTED = ["2026-12-31", "2027-01-01"]   # everything stops after the last one
           CONTROL = "2027-01-04"                  # shown for comparison only
-          EVERY = float(env("EVERY") or 300)      # seconds between checks
+          SHORTEST = float(env("SHORTEST") or 120)  # seconds between checks, random
+          LONGEST = float(env("LONGEST") or 300)
           RUN_FOR = float(env("RUN_FOR") or 330 * 60)
           mode = env("MODE") or "continue"
           topic = (env("NTFY_TOPIC") or "").strip()
@@ -75,13 +75,13 @@ jobs:
                       return True
                   except Exception as e:
                       print("Push failed:", type(e).__name__)
-                      time.sleep(min(5, EVERY))
+                      time.sleep(min(5, LONGEST))
               return False
 
-          def check(wanted):
+          def check(wanted, quantity):
               data = json.loads(post(API, {"currency": "USD", "events": [{
                   "partNumber": PART, "startDate": wanted[0], "endDate": CONTROL,
-                  "quantity": int(env("QUANTITY") or 1)}]}))
+                  "quantity": quantity}]}))
               days = {day["date"]: day for item in data["eventAvailability"]
                       if item.get("partNumber") == PART
                       for day in item.get("calendarDates") or []}
@@ -101,16 +101,32 @@ jobs:
                   results[d] = (is_open, f"AVAILABLE {price}" if is_open else "sold out")
               return results
 
+          def add_pair_info(wanted, results):
+              """For open dates, say whether 2 passes can be bought or only 1."""
+              time.sleep(min(2, LONGEST))
+              try:
+                  pair = check(wanted, 2)
+              except Exception as e:
+                  print("Check for 2 failed:", type(e).__name__, e)
+                  pair = None
+              for d, (is_open, text) in results.items():
+                  if is_open:
+                      note = ("couldn't check for 2" if pair is None
+                              else "2 or more" if pair[d][0] else "only 1 left")
+                      results[d] = (True, f"{text}, {note}")
+
           start, failures, first = time.monotonic(), 0, True
           while True:
               wanted = wanted_now()
               if not wanted:
                   print("January 2 or later. The alert is finished.")
                   sys.exit(0)
-              began = time.monotonic()
               try:
-                  results = check(wanted)
+                  results = check(wanted, 1)
                   failures = 0
+                  if (any(results[d][0] for d in wanted) or mode == "test"
+                          or (first and mode == "watch")):
+                      add_pair_info(wanted, results)
                   summary = "\n".join(f"{d}: {t}" for d, (_, t) in results.items())
                   print(datetime.now(ZoneInfo("America/New_York")).strftime("%b %d %I:%M %p"),
                         "|", summary.replace("\n", " | "))
@@ -126,16 +142,17 @@ jobs:
               except Exception as e:
                   failures += 1
                   print("Check failed:", type(e).__name__, e)
-                  if mode == "test" or (first and mode == "watch") or failures == 6:
+                  if mode == "test" or (first and mode == "watch") or failures == 8:
                       notify("Epic Express alert can't check",
                              f"{type(e).__name__}: {e}. It will keep trying."
                              if mode != "test" else f"{type(e).__name__}: {e}", 4)
               if mode == "test":
                   sys.exit(1 if failures else 0)
               first = False
-              if time.monotonic() - start + EVERY > RUN_FOR:
+              wait = random.uniform(SHORTEST, LONGEST)
+              if time.monotonic() - start + wait > RUN_FOR:
                   break
-              time.sleep(max(0, EVERY - (time.monotonic() - began)))
+              time.sleep(wait)
 
           workflow = env("GITHUB_WORKFLOW_REF").split("@")[0].rsplit("/", 1)[1]
           url = (f"{env('GITHUB_API_URL')}/repos/{env('GITHUB_REPOSITORY')}"
@@ -148,7 +165,7 @@ jobs:
                   break
               except Exception as e:
                   print("Handoff failed:", e)
-                  time.sleep(min(20, EVERY))
+                  time.sleep(min(20, LONGEST))
           else:
               notify("Epic Express alert needs a restart",
                      "Open GitHub and tap Run workflow.", 5)
