@@ -46,8 +46,8 @@ jobs:
           PART = "170150210003"
           WANTED = ["2026-12-31", "2027-01-01"]   # everything stops after the last one
           CONTROL = "2027-01-04"                  # shown for comparison only
-          SHORTEST = float(env("SHORTEST") or 120)  # seconds between checks, random
-          LONGEST = float(env("LONGEST") or 300)
+          SHORTEST = float(env("SHORTEST") or 30)  # seconds between checks, random
+          LONGEST = float(env("LONGEST") or 120)
           RUN_FOR = float(env("RUN_FOR") or 330 * 60)
           mode = env("MODE") or "continue"
           topic = (env("NTFY_TOPIC") or "").strip()
